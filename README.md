@@ -287,13 +287,18 @@ collect (live)  ->  compare data signature  ->  bake  ->  gate  ->  harness  -> 
 
 ## Safety properties
 
-- **Nothing ships unless both gates pass.** `verify_site.js` (provenance,
-  allowlist, freshness, null-vs-zero) and `aw_test.js` (the six views and the
-  honesty rules) must both exit 0. A failure leaves the live site on its last
-  known-good build.
+- **Nothing ships unless every gate passes.** `test_http_retry.py` (the offline
+  retry/degrade policy), `verify_site.js` (provenance, allowlist, freshness,
+  null-vs-zero) and `aw_test.js` (the six views and the honesty rules) must all
+  exit 0. A failure leaves the live site on its last known-good build.
 - **Refuses to build from a dirty source tree.** If anything has modified
   `collector/`, `scripts/` or `template/`, the run aborts rather than baking an
-  unexpected artefact.
+  unexpected artefact. This is deliberate, but it makes uncommitted dev work a
+  **silent outage**: between 2026-10-01 and 2026-12-11 a two-hour edit session
+  left four files dirty, and the daily job failed 64 runs in a row (every run
+  reported `source tree is dirty`) while the live site stayed frozen. If the
+  daily job starts failing with that message, the fix is to finish and commit
+  the work — not to relax the guard.
 - **Refuses synthetic data.** A blob with `mode != "live"` is a hard failure, so
   a broken run can never publish generated satellite grids as federal data.
 - **Asserts freshness advanced.** If `generated_utc` does not move forward, the
