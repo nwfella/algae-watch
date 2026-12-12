@@ -24,6 +24,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import NoReturn
 
 REPO = Path(__file__).resolve().parent.parent
 STATE = REPO / ".refresh_state.json"
@@ -31,11 +32,14 @@ BLOB = REPO / "data" / "algaewatch_data.json"
 INDEX = REPO / "index.html"
 BRANCH = "master"
 LIVE_URL = "https://nwfella.github.io/algae-watch/"
-COLLECT_TIMEOUT = 1200  # live collection takes ~4 min; allow plenty
+COLLECT_TIMEOUT = 1800  # a slow upstream day took 981 s (2026-12-11); the cron
+# scheduler's own script ceiling is 3600 s (cron/scheduler.py _DEFAULT_SCRIPT_TIMEOUT,
+# script_timeout_seconds), so this stays well inside it while leaving ~2x the
+# measured worst-case collect.
 GATE_TIMEOUT = 300
 
 
-def die(msg: str) -> "None":
+def die(msg: str) -> NoReturn:
     """Fail loudly. The cron scheduler turns a non-zero exit into an alert."""
     print("AlgaeWatch refresh FAILED: " + msg)
     sys.exit(1)
@@ -61,10 +65,20 @@ def env() -> dict:
 
 
 def run(cmd: list[str], timeout: int = GATE_TIMEOUT) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        cmd, cwd=str(REPO), env=env(), capture_output=True, text=True,
-        timeout=timeout, errors="replace",
-    )
+    try:
+        return subprocess.run(
+            cmd, cwd=str(REPO), env=env(), capture_output=True, text=True,
+            timeout=timeout, errors="replace",
+        )
+    except subprocess.TimeoutExpired as exc:
+        # A timeout used to escape as a bare traceback, which buries the one fact
+        # an operator needs: WHICH step ran out of time. Name it and keep the
+        # exit non-zero, so the scheduler still raises an alert.
+        partial = ""
+        for stream in (exc.stdout, exc.stderr):
+            if stream:
+                partial += stream if isinstance(stream, str) else stream.decode("utf-8", "replace")
+        die(f"'{' '.join(cmd[:2])}' timed out after {timeout}s\n{tail(partial)}")
 
 
 def tool(name: str) -> str:
