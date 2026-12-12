@@ -245,3 +245,45 @@ An early request cap silently produced slices for only **6 of 13** watchlist sit
 Any cap that truncates the watchlist must emit a warning naming the uncovered sites;
 the default cap is now watchlist-size × window.
 
+## T10. CoastWatch 502/503 is a reload window — ask, do not infer
+
+Measured 2026-09-30: `coastwatch.noaa.gov/erddap` intermittently answers **502/503**
+while the same URL is **200** seconds later. It is not a data problem and not a dead
+host. ERDDAP publishes the reason on its own status page:
+
+```
+https://coastwatch.noaa.gov/erddap/status.html
+  "LoadDatasets started 9m 12s ago and finished after 35 seconds."   <- idle
+```
+
+A cycle still running has the same `started ... ago` opening with **no**
+`finished after`, so the state is machine-readable before a single satellite request
+is spent. Three mitigations, all in `collector/collect.py`:
+
+| Mitigation | Where | Why |
+|---|---|---|
+| **Pre-flight reload gate** | `erddap_wait_for_reload()`, called before the satellite sweep and again on each ERDDAP retry | waits out a reload instead of burning the retry budget inside it |
+| **Widened retry policy** | `RETRY_DELAYS` now 6 attempts; adds jitter, honours `Retry-After`, and caps sleep **per request AND per run** (`RETRY_TOTAL_BUDGET_SECONDS`) | ~182 satellite requests × a per-request budget could otherwise outlive the caller's 1200 s collect timeout |
+| **Partial publish** | `load_cyan(..., failures=...)` records a dead layer in `blob.degraded` + `sat_layers[].available` | one dead layer no longer leaves the whole live site a day stale |
+
+**Degradation rules, so the UI cannot lie:**
+- A layer with `available: false` renders **"unavailable"**, never "no data" — NOAA
+  publishing nothing and NOAA being unreachable are different facts.
+- An incomplete site window is **dropped**, not composited short (a shorter window
+  understates the mean).
+- `daily_refresh.py` reports a degraded publish on stdout, but only when the degraded
+  **set** changes, so a multi-day outage does not page once a day.
+
+**Verified routes that are NOT viable** (checked live, do not re-spec):
+- `coastwatch.glerl.noaa.gov` hosts the **same dataset ID** but sits behind **Anubis**
+  (proof-of-work bot challenge) — returns an HTML challenge to plain `urllib`.
+- `cwcgom.aoml`, `oceanwatch.pifsc`, `erddap.marine.usf`, `erddap.secoora` are
+  reachable and not bot-blocked but **do not host** `noaacwNPPN20S3ASCIDINEOF2kmDaily`.
+- `SECOORA` carries **in-situ** pier/dock chlorophyll (incl. Charleston Harbor), which
+  is a cross-check, not a grid replacement.
+- `.csv` / `.nc` / `.json` all behave identically — no format-specific escape.
+- `coastwatch.noaa.gov/thredds/` (OPeNDAP) is live and carries VIIRS L3 ocean colour at
+  2 km, but no confirmed `chlor_a` DINEOF equivalent — a candidate second service
+  stack, not yet a drop-in.
+
+

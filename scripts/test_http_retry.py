@@ -20,6 +20,7 @@ import io
 import sys
 import urllib.error
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -78,11 +79,32 @@ WQP = "https://www.waterqualitydata.us/data/Result/search"
 # Keep the real delays out of the test run; the policy is what is under test.
 REAL_DELAYS = collect.RETRY_DELAYS
 REAL_BUDGET = collect.RETRY_BUDGET_SECONDS
+REAL_TOTAL_BUDGET = collect.RETRY_TOTAL_BUDGET_SECONDS
+REAL_GATE = collect.ERDDAP_RELOAD_GATE
+
+# Record sleeps instead of performing them, so retry TIMING (Retry-After,
+# jitter bounds, the run-wide cap) can be asserted without a slow test run.
+SLEEPS: list[float] = []
+REAL_SLEEP = collect.time.sleep
+
+
+def record_sleep(seconds: float) -> None:
+    SLEEPS.append(seconds)
+
+
+collect.time.sleep = record_sleep
 
 
 def with_fast_retries() -> None:
+    SLEEPS.clear()
+    collect.reset_retry_budget()
     collect.RETRY_DELAYS = (0.001, 0.001, 0.001)
     collect.RETRY_BUDGET_SECONDS = 1.0
+    collect.RETRY_TOTAL_BUDGET_SECONDS = 60.0
+    # The reload gate fetches status.html through urlopen, which is scripted
+    # here. It is pinned as a pure parser instead (see the gate checks below),
+    # so a gate call can never eat a response the test scripted.
+    collect.ERDDAP_RELOAD_GATE = False
 
 
 def main() -> int:
@@ -173,8 +195,115 @@ def main() -> int:
         check("allowlist violation" in str(exc), "a non-.gov host is still refused by the allowlist")
     check(len(CALLS) == 0, "a refused host never reaches the network")
 
+    # --- 10. the widened policy is what the tests above assume ----------------
+    check(len(REAL_DELAYS) + 1 == 6,
+          f"retry policy allows 6 attempts per request (got {len(REAL_DELAYS) + 1})")
+    check(REAL_TOTAL_BUDGET < 1200,
+          f"the run-wide sleep budget stays under the 1200s collect timeout (got {REAL_TOTAL_BUDGET:g}s)")
+
+    # --- 11. Retry-After is honoured -----------------------------------------
+    with_fast_retries()
+    collect.RETRY_DELAYS = (0.001,)
+    # A realistic budget: with_fast_retries()' 1s cap would (correctly) clamp a
+    # 30s Retry-After, and this check is about honouring the header at all.
+    collect.RETRY_BUDGET_SECONDS = 1000.0
+    err = urllib.error.HTTPError(
+        URL, 503, "boom", {"Retry-After": "30"}, io.BytesIO(b"temporary")
+    )
+    install([err, b"ok"])
+    try:
+        out = collect.http_get(URL)
+        check(out == b"ok", "a 503 carrying Retry-After is still retried")
+    except SystemExit as exc:
+        check(False, f"a Retry-After response should be retried: {exc}")
+    check(bool(SLEEPS) and max(SLEEPS) >= 30.0,
+          f"Retry-After: 30 makes the client wait >=30s (slept {[round(s, 3) for s in SLEEPS]})")
+
+    # --- 12. jitter stays inside its documented band -------------------------
+    with_fast_retries()
+    collect.RETRY_DELAYS = (10.0,)
+    # Raise the per-request budget too, or min(delay, budget) caps the delay at
+    # with_fast_retries()' 1s and the jitter band is never exercised.
+    collect.RETRY_BUDGET_SECONDS = 1000.0
+    install([http_error(503, b"temporary"), b"ok"])
+    collect.http_get(URL)
+    band = [s for s in SLEEPS if s > 1.0]
+    lo = 10.0 * (1.0 - collect.RETRY_JITTER)
+    hi = 10.0 * (1.0 + collect.RETRY_JITTER)
+    check(len(band) == 1 and lo <= band[0] <= hi,
+          f"the jittered delay stays within +/-{collect.RETRY_JITTER:.0%} of 10s (slept {band})")
+
+    # --- 13. one failing run cannot spend N per-request budgets --------------
+    with_fast_retries()
+    collect.RETRY_DELAYS = (10.0, 10.0, 10.0, 10.0, 10.0)
+    collect.RETRY_BUDGET_SECONDS = 1000.0
+    collect.RETRY_TOTAL_BUDGET_SECONDS = 25.0
+    install([http_error(503, b"temporary")] * 6)
+    try:
+        collect.http_get(URL)
+        check(False, "an exhausted run-wide budget must fail loudly")
+    except SystemExit:
+        pass
+    check(sum(SLEEPS) <= 25.0 + 1e-6,
+          f"total retry sleeping stays inside the run-wide budget (slept {sum(SLEEPS):g}s of 25s)")
+
+    # --- 14. the ERDDAP reload gate parses both states -----------------------
+    check(
+        collect.erddap_load_in_progress(
+            "LoadDatasets started 9m 12s ago and finished after 35 seconds."
+        ) is False,
+        "the gate reads a FINISHED LoadDatasets cycle as idle",
+    )
+    check(
+        collect.erddap_load_in_progress("LoadDatasets started 12s ago, still running.") is True,
+        "the gate reads a RUNNING LoadDatasets cycle as in progress",
+    )
+    check(
+        collect.erddap_load_in_progress(
+            "<html>LoadDatasets.run(LoadDatasets.java:247)</html>"
+        ) is False,
+        "a status page with only stack-trace mentions is not treated as reloading",
+    )
+    check(
+        collect.erddap_load_in_progress("") is False,
+        "an unreadable status page is treated as clear (the gate must never block collection)",
+    )
+
+    # --- 15. a dead satellite upstream degrades the LAYER, not the run -------
+    # This is the fix for the failure mode that left the live site a day stale:
+    # one coastwatch 502 used to abort the whole collect.
+    with_fast_retries()
+    collect.RETRY_DELAYS = (0.001,)
+    spec = collect.SAT_DATASETS[0]
+    sites = [{"id": "test-site", "lat": 33.0, "lon": -80.0}]
+    when = datetime(2026, 9, 30, 12, 0, 0)
+    failures: dict = {}
+    install([http_error(503, b"temporary")] * 2)  # axis-max lookup, then its retry
+    try:
+        entries = collect.load_cyan(False, sites, when, 0.3, 10, 2, spec, failures)
+        check(failures.get(spec["id"]) is not None,
+              "a dead satellite upstream is recorded as a degraded layer")
+        check(isinstance(entries, list),
+              "the degraded layer returns partial data instead of raising")
+    except SystemExit as exc:
+        check(False, f"a dead satellite upstream must not abort the collect: {exc}")
+
+    # ...and the same call WITHOUT a failures sink must still fail loudly, so a
+    # caller that cannot tolerate loss keeps its old contract.
+    with_fast_retries()
+    collect.RETRY_DELAYS = (0.001,)
+    install([http_error(503, b"temporary")] * 2)
+    try:
+        collect.load_cyan(False, sites, when, 0.3, 10, 2, spec)
+        check(False, "without a failures sink a dead layer must still fail loudly")
+    except SystemExit:
+        check(True, "without a failures sink a dead layer still fails loudly (contract kept)")
+
     collect.RETRY_DELAYS = REAL_DELAYS
     collect.RETRY_BUDGET_SECONDS = REAL_BUDGET
+    collect.RETRY_TOTAL_BUDGET_SECONDS = REAL_TOTAL_BUDGET
+    collect.ERDDAP_RELOAD_GATE = REAL_GATE
+    collect.time.sleep = REAL_SLEEP
 
     if FAILS:
         print(f"FAIL: {len(FAILS)} assertion(s) failed")

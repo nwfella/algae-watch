@@ -368,10 +368,41 @@ function main() {
         'every fresh tile render clears the drag offset (no compounding)');
 
   // hit-testing
-  const target = watchPts[0];
-  const tp = AW.project(target.lon, target.lat, 800, 400, fitted);
-  const hit = AW.nearestSite(ixReal, tp.x + 4, tp.y + 4, 800, 400, 16, fitted);
-  check(hit && hit.id === target.id, 'nearestSite() hit-tests the pin under the cursor');
+  // Pick the MOST ISOLATED watchlist pin for the tolerance test. Pins collapse
+  // onto one another where the data is dense: at this fitted view the nearest
+  // neighbour of watchPts[0] is 1.4 px away and 68 of the 491 plotted sites sit
+  // inside the 16 px hit radius, so "the pin under the cursor" there genuinely
+  // IS the neighbour, and nearestSite() returning it is correct. The assumption
+  // that watchPts[0] stands alone only held while the site count was small.
+  function nearestNeighbourPx(t) {
+    const p0 = AW.project(t.lon, t.lat, 800, 400, fitted);
+    let best = Infinity;
+    Object.keys(ixReal.byId).forEach((id) => {
+      const s = ixReal.byId[id];
+      if (!s || s.id === t.id || !Number.isFinite(s.lat) || !Number.isFinite(s.lon)) return;
+      const p = AW.project(s.lon, s.lat, 800, 400, fitted);
+      best = Math.min(best, Math.hypot(p.x - p0.x, p.y - p0.y));
+    });
+    return best;
+  }
+  const ranked = watchPts
+    .map((s) => ({ site: s, gap: nearestNeighbourPx(s) }))
+    .sort((a, b) => b.gap - a.gap);
+  const target = ranked.length ? ranked[0].site : null;
+  const targetGap = ranked.length ? ranked[0].gap : 0;
+  // A 4 px offset must still land on the target, so its isolation has to clear
+  // the hit radius twice over - otherwise the assertion measures which two pins
+  // happen to overlap rather than the hit test itself.
+  check(target !== null && targetGap > 32,
+        `an isolated watchlist pin exists for the tolerance test (${targetGap.toFixed(1)} px to its nearest neighbour)`);
+  if (target) {
+    const tp = AW.project(target.lon, target.lat, 800, 400, fitted);
+    const hit = AW.nearestSite(ixReal, tp.x + 4, tp.y + 4, 800, 400, 16, fitted);
+    check(hit && hit.id === target.id, 'nearestSite() hit-tests the pin under the cursor');
+    // An exact centre hit must resolve to the pin itself however dense the map.
+    check((AW.nearestSite(ixReal, tp.x, tp.y, 800, 400, 16, fitted) || {}).id === target.id,
+          'nearestSite() resolves an exact hit on the pin centre to that pin');
+  }
   check(AW.nearestSite(ixReal, -5000, -5000, 800, 400, 16, fitted) === null,
         'nearestSite() returns null for a click far from any pin');
 

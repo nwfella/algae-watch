@@ -10,12 +10,14 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import random
 import re
 import sys
 import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -347,11 +349,134 @@ def state_from_nws(area_desc: str) -> str | None:
 # Neither is a data problem, so both are retried. A genuine client error is
 # NEVER retried: WQP answers an unknown characteristicName with a bare HTTP 400
 # and an empty body, and that must keep failing loudly on the first attempt.
-RETRY_DELAYS = (5.0, 20.0, 60.0)  # 4 attempts total per request
+#
+# 2026-09-30: widened after a live 502/503 sweep showed the ERDDAP reload window
+# outlasting the old 4-attempt/240 s policy. Three changes, all evidence-driven:
+#   * more attempts, longer tail (a reload cycle is ~35 s of active loading but
+#     the 502/503 tail around it runs for minutes)
+#   * jitter, so a run that fails does not retry in lockstep with the reload
+#   * a TOTAL sleep budget across the whole run, because the per-request budget
+#     is multiplied by ~182 satellite requests and could otherwise blow the
+#     caller's 1200 s collect timeout.
+class UpstreamUnavailable(SystemExit):
+    """A transient upstream fault survived the whole retry policy.
+
+    Subclasses SystemExit, so an uncaught failure still aborts the run loudly
+    with a non-zero exit. Callers that can degrade gracefully - the satellite
+    layers, which are redundant with each other - may catch it and carry on
+    with partial data instead of taking the whole refresh down.
+    """
+
+
+RETRY_DELAYS = (5.0, 20.0, 60.0, 120.0, 180.0)  # 6 attempts total per request
 RETRY_HTTP_CODES = frozenset({408, 425, 429, 500, 502, 503, 504, 507, 509})
 # Cap the total sleeping so a bad upstream day cannot outlive the caller's
 # collect timeout (daily_refresh.py allows 1200 s for the whole collector).
-RETRY_BUDGET_SECONDS = 240.0
+RETRY_BUDGET_SECONDS = 300.0
+# ...and cap it AGAIN across every request in the run, so N failing requests
+# cannot each spend the per-request budget.
+RETRY_TOTAL_BUDGET_SECONDS = 420.0
+# +/- this fraction on every delay, so retries do not synchronise into a
+# thundering herd against an upstream that is already reloading.
+RETRY_JITTER = 0.15
+_retry_slept_total = 0.0
+
+
+def reset_retry_budget() -> None:
+    """Zero the run-wide sleep budget (tests, and each top-level collect run)."""
+    global _retry_slept_total
+    _retry_slept_total = 0.0
+
+
+def retry_slept_total() -> float:
+    return _retry_slept_total
+
+
+def _retry_after_seconds(exc: urllib.error.HTTPError) -> float | None:
+    """Honour a server's Retry-After, in either of its two legal forms."""
+    try:
+        raw = (exc.headers.get("Retry-After") if exc.headers else None) or ""
+    except Exception:  # pragma: no cover - defensive
+        return None
+    raw = raw.strip()
+    if not raw:
+        return None
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(raw)
+    except Exception:
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+
+
+# --- ERDDAP reload gate ------------------------------------------------------
+# CoastWatch ERDDAP runs a periodic LoadDatasets cycle; during it, requests
+# answer 502/503 even though `wget` of the same URL succeeds a minute later.
+# The server publishes that state on its status page, so we can ask before
+# hammering it instead of inferring it from failures:
+#
+#   "LoadDatasets started 9m 12s ago and finished after 35 seconds."   <- idle
+#
+# A cycle still running has the same "started ... ago" opening with no
+# "finished after" yet. The gate is best-effort by design: a status page we
+# cannot read must never block collection that would otherwise have worked.
+ERDDAP_HOST = "coastwatch.noaa.gov"
+ERDDAP_STATUS_URL = f"https://{ERDDAP_HOST}/erddap/status.html"
+ERDDAP_RELOAD_MAX_WAIT = 240.0  # never sleep longer than this per gate call
+ERDDAP_RELOAD_POLL = 20.0
+# Offline tests flip this off so the gate cannot consume their scripted
+# urlopen responses; the parser itself is unit-tested directly.
+ERDDAP_RELOAD_GATE = True
+
+_LOAD_START = re.compile(r"LoadDatasets\s+started[^<]*", re.IGNORECASE)
+
+
+def erddap_load_in_progress(html: str) -> bool:
+    """True when ERDDAP reports a LoadDatasets cycle that has not finished."""
+    for frag in _LOAD_START.findall(html or ""):
+        return not re.search(r"finished\s+after", frag, re.IGNORECASE)
+    return False
+
+
+def erddap_status_html(timeout: int = 20) -> str | None:
+    """Best-effort fetch of the ERDDAP status page. Never raises."""
+    try:
+        req = urllib.request.Request(ERDDAP_STATUS_URL, headers={"User-Agent": BROWSER_UA})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read().decode("utf-8", errors="replace")
+    except Exception:
+        return None
+
+
+def erddap_wait_for_reload(max_wait: float = ERDDAP_RELOAD_MAX_WAIT) -> float:
+    """Sleep while a LoadDatasets cycle is running. Returns seconds slept."""
+    if not ERDDAP_RELOAD_GATE or max_wait <= 0:
+        return 0.0
+    slept = 0.0
+    while slept < max_wait:
+        html = erddap_status_html()
+        if html is None or not erddap_load_in_progress(html):
+            return slept
+        nap = min(ERDDAP_RELOAD_POLL, max_wait - slept)
+        print(
+            f"  ERDDAP dataset reload in progress - waiting {nap:g}s before retrying",
+            file=sys.stderr,
+        )
+        time.sleep(nap)
+        slept += nap
+    print(
+        f"  ERDDAP still reloading after {slept:g}s - proceeding anyway",
+        file=sys.stderr,
+    )
+    return slept
+
 
 
 def _error_body(exc: urllib.error.HTTPError) -> str:
@@ -364,12 +489,22 @@ def _error_body(exc: urllib.error.HTTPError) -> str:
 
 
 def http_get(url: str, ua: str = BROWSER_UA, timeout: int = 30) -> bytes:
-    """GET with bounded retries on the transient faults these .gov APIs emit."""
+    """GET with bounded retries on the transient faults these .gov APIs emit.
+
+    Retry delays carry jitter, honour a server's Retry-After, and draw on BOTH a
+    per-request and a run-wide sleep budget. A CoastWatch request additionally
+    consults ERDDAP's own reload state before sleeping, because during a
+    LoadDatasets cycle the 502/503 tail runs for minutes and a fixed backoff
+    either gives up too early or spins against a server that told us to wait.
+    """
+    global _retry_slept_total
     allowlist_guard(url)
+    is_erddap = urllib.parse.urlsplit(url).hostname == ERDDAP_HOST
     budget = RETRY_BUDGET_SECONDS
     attempts = len(RETRY_DELAYS) + 1
     for attempt in range(attempts):
         req = urllib.request.Request(url, headers={"User-Agent": ua})
+        retry_after: float | None = None
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return resp.read()
@@ -382,23 +517,45 @@ def http_get(url: str, ua: str = BROWSER_UA, timeout: int = 30) -> bytes:
             exc_retry = exc.code in RETRY_HTTP_CODES or (
                 exc.code == 404 and "unknown datasetid" in detail.lower()
             )
+            if exc_retry:
+                retry_after = _retry_after_seconds(exc)
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             exc_detail = f"{type(exc).__name__}: {exc} from {url}"
             exc_retry = isinstance(
                 exc, (urllib.error.URLError, TimeoutError, ConnectionError)
             )
 
-        if not exc_retry or attempt >= attempts - 1 or budget <= 0:
-            raise SystemExit("fail loudly: " + exc_detail)
-        delay = min(RETRY_DELAYS[attempt], budget)
-        budget -= delay
+        run_left = RETRY_TOTAL_BUDGET_SECONDS - _retry_slept_total
+        if not exc_retry or attempt >= attempts - 1 or budget <= 0 or run_left <= 0:
+            raise UpstreamUnavailable("fail loudly: " + exc_detail)
+
+        # Ask the upstream what it wants before deciding how long to wait.
+        waited = 0.0
+        if is_erddap:
+            waited = erddap_wait_for_reload(
+                max_wait=min(ERDDAP_RELOAD_MAX_WAIT, budget, run_left)
+            )
+        delay = 0.0 if waited else min(RETRY_DELAYS[attempt], budget, run_left)
+        if delay:
+            delay *= 1.0 + random.uniform(-RETRY_JITTER, RETRY_JITTER)
+        if retry_after is not None:
+            delay = max(delay, min(retry_after, run_left))
+        # Clamp LAST: jitter and Retry-After can both push a delay past what is
+        # left, and the run-wide budget is a hard ceiling (it exists to bound the
+        # whole collect, so overshooting it by a jitter fraction per request
+        # would defeat the point).
+        delay = max(0.0, min(delay, run_left, budget))
+        if delay:
+            time.sleep(delay)
+        spent = waited + delay
+        _retry_slept_total += spent
+        budget -= spent
         print(
             f"transient upstream failure on attempt {attempt + 1}/{attempts}, "
-            f"retrying in {delay:g}s -- {exc_detail.splitlines()[0]}",
+            f"retrying in {spent:g}s -- {exc_detail.splitlines()[0]}",
             file=sys.stderr,
         )
-        time.sleep(delay)
-    raise SystemExit(f"fail loudly: retries exhausted for {url}")  # pragma: no cover
+    raise UpstreamUnavailable(f"fail loudly: retries exhausted for {url}")  # pragma: no cover
 
 
 def http_get_json(url: str, ua: str = BROWSER_UA) -> object:
@@ -665,7 +822,7 @@ def cyan_window_end(now: datetime, offline: bool, dataset_id: str | None = None)
     return min(yesterday, sat_available_through(dataset_id or SAT_DATASETS[0]["dataset_id"]))
 
 
-def load_cyan(offline: bool, watchlist: list[dict], now: datetime, pad: float, max_requests: int, window: int = 7, spec: dict | None = None) -> list[dict]:
+def load_cyan(offline: bool, watchlist: list[dict], now: datetime, pad: float, max_requests: int, window: int = 7, spec: dict | None = None, failures: dict | None = None) -> list[dict]:
     """Fetch a padded bbox slice per watchlist site and form a weekly composite.
 
     `spec` selects which CoastWatch dataset to read (see SAT_DATASETS); entries
@@ -674,16 +831,32 @@ def load_cyan(offline: bool, watchlist: list[dict], now: datetime, pad: float, m
 
     The composite is the cell-wise mean of non-null values across the rolling
     window; a cell with no retrieval anywhere stays null (never 0).
+
+    `failures`, when supplied, turns a dead upstream into a DEGRADED LAYER: the
+    error text is recorded under the layer id and whatever was already fetched
+    is returned. The two satellite layers are redundant with each other, so one
+    layer losing its upstream must not take the whole refresh down with it -
+    before this, a single coastwatch 502 left the entire live site a day stale.
     """
     spec = spec or SAT_DATASETS[0]
     window = max(window, 1)
     sat_entries: list[dict] = []
     requests = 0
     latest_date = (now - timedelta(days=1)).strftime("%Y-%m-%d")
-    window_end = cyan_window_end(now, offline, spec["dataset_id"])
+    try:
+        window_end = cyan_window_end(now, offline, spec["dataset_id"])
+    except UpstreamUnavailable as exc:
+        # The axis-max lookup is the first thing to hit the network, so a
+        # reload window is usually caught right here.
+        if failures is None:
+            raise  # no sink: this caller cannot tolerate loss, so fail loudly
+        failures[spec["id"]] = str(exc)
+        return []
     window_end_dt = datetime.fromisoformat(window_end)
 
     for site in watchlist:
+        if failures is not None and spec["id"] in failures:
+            break
         if requests >= max_requests:
             break
         lat = site.get("lat")
@@ -701,18 +874,28 @@ def load_cyan(offline: bool, watchlist: list[dict], now: datetime, pad: float, m
         if offline:
             dated_grids = [(latest_date, deterministic_grid(site["id"], pad, rows=5, cols=6)[0])]
         else:
-            for day in range(window):
-                if requests >= max_requests:
-                    break
-                date = (window_end_dt - timedelta(days=day)).strftime("%Y-%m-%d")
-                query = (
-                    f"chlor_a%5B({date})%5D%5B(0.0)%5D"
-                    f"%5B({lat_lo}):1:({lat_hi})%5D%5B({lon_lo}):1:({lon_hi})%5D"
-                )
-                url = f"{spec['url']}?{query}"
-                body = http_get(url, ua=BROWSER_UA).decode("utf-8", errors="replace")
-                requests += 1
-                dated_grids.append((date, parse_cyan_csv(body)))
+            try:
+                for day in range(window):
+                    if requests >= max_requests:
+                        break
+                    date = (window_end_dt - timedelta(days=day)).strftime("%Y-%m-%d")
+                    query = (
+                        f"chlor_a%5B({date})%5D%5B(0.0)%5D"
+                        f"%5B({lat_lo}):1:({lat_hi})%5D%5B({lon_lo}):1:({lon_hi})%5D"
+                    )
+                    url = f"{spec['url']}?{query}"
+                    body = http_get(url, ua=BROWSER_UA).decode("utf-8", errors="replace")
+                    requests += 1
+                    dated_grids.append((date, parse_cyan_csv(body)))
+            except UpstreamUnavailable as exc:
+                # Drop this site's INCOMPLETE window rather than compositing a
+                # short window (which would understate the mean), record why the
+                # layer is short, and stop asking - every later site would fail
+                # the same way and burn retry budget for nothing.
+                if failures is None:
+                    raise  # no sink: keep the old fail-loudly contract
+                failures[spec["id"]] = str(exc)
+                break
 
         daily_grids = [g for _, g in dated_grids]
         grid = composite_grid(daily_grids)
@@ -1021,10 +1204,26 @@ def main() -> int:
     specs = [s for s in SAT_DATASETS if not want or s["id"] in want]
     if not specs:
         raise SystemExit(f"fail loudly: --layers {args.layers!r} matches no SAT_DATASETS id")
+
+    # Ask ERDDAP whether it is mid-reload BEFORE the satellite sweep, so a run
+    # that starts inside a LoadDatasets cycle waits it out instead of spending
+    # its whole retry budget on the fault.
+    if not args.offline:
+        reset_retry_budget()
+        gate_waited = erddap_wait_for_reload()
+        if gate_waited:
+            print(f"  pre-flight gate: waited {gate_waited:g}s for the ERDDAP reload to finish")
+
+    layer_errors: dict[str, str] = {}
     sat_entries: list[dict] = []
     for spec in specs:
         sat_entries.extend(
-            load_cyan(args.offline, watchlist, now, args.pad, args.max_requests, args.window, spec)
+            load_cyan(args.offline, watchlist, now, args.pad, args.max_requests, args.window, spec, layer_errors)
+        )
+    for lid, err in sorted(layer_errors.items()):
+        print(
+            f"  DEGRADED LAYER {lid}: {err.splitlines()[0]}",
+            file=sys.stderr,
         )
 
     observations: list[dict] = list(wqp_rows)
@@ -1120,6 +1319,11 @@ def main() -> int:
                 "sites": len(entries),
                 "sites_with_data": len(dates),
                 "sites_with_value": len(values),
+                # A layer whose upstream failed is still described, so the UI
+                # can say "unavailable" instead of rendering an empty layer as
+                # if NOAA had simply published nothing.
+                "available": spec["id"] not in layer_errors,
+                "error": layer_errors.get(spec["id"]),
             }
         )
 
@@ -1148,6 +1352,11 @@ def main() -> int:
             for s in sat_entries
         ],
         "sat_layers": sat_layers,
+        # Non-empty when a satellite layer's upstream failed and was tolerated.
+        # daily_refresh.py surfaces this so a degraded publish is never silent.
+        "degraded": [
+            {"layer": lid, "error": err} for lid, err in sorted(layer_errors.items())
+        ],
         "alerts": alerts,
         "baselines": baselines,
         "coverage": coverage,

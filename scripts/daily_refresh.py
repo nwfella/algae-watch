@@ -86,6 +86,29 @@ def tail(text: str, n: int = 900) -> str:
     return text[-n:]
 
 
+def degraded_report(blob: dict, degraded: list) -> str:
+    """Say so when a satellite layer published DEGRADED.
+
+    The collector tolerates a dead satellite upstream so the site keeps
+    shipping (lab, USGS and NWS sources are unaffected), but a degraded publish
+    must never be silent - that is exactly how a stale artifact went unnoticed
+    before. Reported only when the degraded SET changes, so a multi-day outage
+    does not page once a day.
+    """
+    if not degraded:
+        return ""
+    out = [
+        f"AlgaeWatch: DEGRADED publish - {len(degraded)} satellite layer(s) unavailable "
+        f"({blob.get('generated_utc')})"
+    ]
+    for d in degraded:
+        first = (d.get("error") or "unknown error").splitlines()[0]
+        out.append(f"  - {d.get('layer')}: {first}")
+    out.append("  site shipped with its remaining layers; WQP/USGS/NWS data is unaffected")
+    out.append(f"  live: {LIVE_URL}")
+    return "\n".join(out)
+
+
 def data_signature(blob: dict) -> str:
     """Hash the DATA, ignoring the bake timestamp.
 
@@ -177,14 +200,23 @@ def main() -> int:
         die(f"generated_utc did not advance ({prev_gen} -> {gen}) - collector may have served a cache")
 
     sig = data_signature(blob)
+    degraded = blob.get("degraded") or []
+    deg_keys = sorted(str(d.get("layer")) for d in degraded if d.get("layer"))
 
     # --- 2. nothing moved? stay silent --------------------------------------
     if prev.get("signature") == sig:
         STATE.write_text(json.dumps({
             "generated_utc": gen,
             "signature": sig,
+            "degraded": deg_keys,
             "checked_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }, indent=1), encoding="utf-8")
+        # Data is unchanged, but if a layer's health CHANGED (recovered or newly
+        # degraded) that is worth saying once, even with nothing to deploy.
+        if deg_keys != sorted(prev.get("degraded") or []):
+            msg = degraded_report(blob, degraded)
+            if msg:
+                print(msg)
         return 0  # no stdout -> the cron scheduler sends nothing
 
     # --- 3. bake ------------------------------------------------------------
@@ -231,14 +263,19 @@ def main() -> int:
         "generated_utc": gen,
         "signature": sig,
         "alerts": [list(s) for s in sigs],
+        "degraded": deg_keys,
         "checked_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }, indent=1), encoding="utf-8")
 
     # --- 7. report: quiet watchdog ------------------------------------------
     # Silent on a routine refresh; stdout only when something needs attention.
-    msg = build_report(blob, new_alerts)
-    if msg:
-        print(msg)
+    # A degraded publish always says so, ahead of any breach detail.
+    parts = [
+        p for p in (degraded_report(blob, degraded), build_report(blob, new_alerts))
+        if p
+    ]
+    if parts:
+        print("\n".join(parts))
     return 0
 
 

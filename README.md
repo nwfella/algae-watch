@@ -181,11 +181,40 @@ request for it answers `HTTP 404 … Currently unknown datasetID`, and the same 
 is 200 again a minute later. Windows DNS also blips during the morning catch-up
 burst (`Errno 11001 getaddrinfo failed`). Between 2026-09-24 and 2026-09-29 four
 of six scheduled runs died on one of those two and left the live site a day
-stale, so `http_get()` now retries `5 s / 20 s / 60 s` (4 attempts, 240 s total
-sleep budget) on 5xx, 429, timeouts, connection failures and *that specific* 404.
+stale, so `http_get()` retries on 5xx, 429, timeouts, connection failures and
+*that specific* 404. Since 2026-09-30 the policy is `5 s / 20 s / 60 s / 120 s /
+180 s` (6 attempts), with three additions:
+
+- **jitter** (±15 %), so a failing run does not retry in lockstep with the reload;
+- a server's **`Retry-After`** is honoured when present;
+- sleep is capped **per request (`RETRY_BUDGET_SECONDS`) *and* across the whole
+  run (`RETRY_TOTAL_BUDGET_SECONDS`)**, because ~182 satellite requests each
+  spending a per-request budget would outlive the caller's 1200 s collect
+  timeout — setting one budget without the other is the bug this guards.
+
 A genuine client error is never retried — WQP answers an unknown
 `characteristicName` with a bare `HTTP 400` and an empty body, and that must keep
 failing loudly on the first attempt.
+
+### CoastWatch reload gate and degraded layers
+
+`https://coastwatch.noaa.gov/erddap/status.html` states whether a `LoadDatasets`
+cycle is running (`"LoadDatasets started 9m 12s ago and finished after 35
+seconds."` is an idle server; a running cycle has no `finished after`).
+`erddap_wait_for_reload()` reads that **before** the satellite sweep and again on
+each ERDDAP retry, so the run waits the reload out instead of spending its retry
+budget inside it. An unreadable status page counts as clear: the gate may never
+block collection that would otherwise have worked.
+
+A satellite layer that still fails is **degraded, not fatal**. `load_cyan(...,
+failures=...)` records it in `blob.degraded` and `sat_layers[].available`, so a
+dead upstream publishes the site without that layer rather than leaving the whole
+artifact a day stale. The rules that keep that honest:
+
+- an unavailable layer renders **`unavailable`**, never `no data`;
+- an **incomplete** site window is dropped, not composited short;
+- `daily_refresh.py` prints a degraded-publish notice, but only when the degraded
+  **set changes**, so a multi-day outage does not page daily.
 
 `scripts/aw_test.js` loads the **baked** artifact, extracts the real blob,
 executes the app script in a bare sandbox with no DOM, and asserts the honesty

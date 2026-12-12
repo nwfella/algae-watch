@@ -509,6 +509,15 @@ ul.tight li{margin:3px 0}
       out.push(kv(r.label + ' \u2014 newest', esc(fmtAge(f[r.key], gen))
         + ' <span class="dim">(' + r.why + ')</span>'));
     });
+    // A layer with no freshness entry is indistinguishable from one NOAA
+    // simply has not refreshed, so say which it is. Silence would let a dead
+    // upstream read as a quiet dataset.
+    (blob.sat_layers || []).forEach(function (L) {
+      if (L.available !== false) return;
+      out.push(kv('Satellite \u2014 ' + esc(L.short || L.id) + ' \u2014 status',
+        'UNAVAILABLE this build <span class="dim">(upstream failed; the other satellite '
+        + 'layer and all lab/sensor sources are unaffected)</span>'));
+    });
     var ages = [];
     (blob.observations || []).forEach(function (o) {
       if (o.source_id !== 'wqp' || !o.ts) return;
@@ -532,11 +541,18 @@ ul.tight li{margin:3px 0}
       + '<span class="dim" style="font-size:12px">Satellite layer:</span>'];
     ix.satLayers.forEach(function (L) {
       var on = L.id === lid;
-      var age = L.newest ? fmtAge(L.newest, gen) : 'no data';
+      // A layer whose upstream failed this build is reported as UNAVAILABLE,
+      // never as "no data" - NOAA publishing nothing and NOAA being unreachable
+      // are different facts and the label must not blur them.
+      var down = L.available === false;
+      var age = down ? 'unavailable' : (L.newest ? fmtAge(L.newest, gen) : 'no data');
+      var tip = down
+        ? (L.label || L.id) + ' \u2014 upstream unavailable this build; the other layer is unaffected'
+        : (L.label || L.id) + ' \u2014 newest retrieved ' + (L.newest || 'n/a')
+          + ' (' + (L.res_km === null || L.res_km === undefined ? '?' : L.res_km) + ' km)';
       out.push('<button type="button" class="btn' + (on ? ' primary' : '') + '" data-layer="' + esc(L.id) + '"'
         + ' aria-pressed="' + (on ? 'true' : 'false') + '"'
-        + ' title="' + esc((L.label || L.id) + ' \u2014 newest retrieved ' + (L.newest || 'n/a')
-          + ' (' + (L.res_km === null || L.res_km === undefined ? '?' : L.res_km) + ' km)') + '">'
+        + ' title="' + esc(tip) + '">'
         + esc(L.short || L.id) + ' &middot; ' + esc(age) + '</button>');
     });
     out.push('</div>');
